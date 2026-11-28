@@ -60,6 +60,7 @@ class CarController(CarControllerBase):
     self.last_torque = 0
     self.last_angle = 0
     self.lta_active = False
+    self.lta_release_frames = 0
     self.alert_active = False
 
     # Vehicle model for LTA lateral limiting, only used with angle control
@@ -140,10 +141,18 @@ class CarController(CarControllerBase):
                                                                self.params.MAX_LTA_DRIVER_TORQUE_ALLOWANCE], [0., 1.])
         apply_angle += driver_blend * (steering_angle - apply_angle)
 
+        # Release LTA while the driver turns the wheel fast or past what LTA can command, and briefly after: the EPS
+        # faults LTA when the wheel turns fast with LTA requested, not when it is released
+        if abs(CS.out.steeringTorque) >= self.params.LTA_RELEASE_DRIVER_TORQUE and \
+           (abs(CS.out.steeringRateDeg) >= self.params.LTA_RELEASE_RATE or abs(steering_angle) >= self.params.LTA_RELEASE_ANGLE):
+          self.lta_release_frames = self.params.LTA_RELEASE_FRAMES
+        elif self.lta_release_frames > 0:
+          self.lta_release_frames -= 1
+
         # Don't start steering while the last angle sent, which safety checks the next one against, is beyond the
         # lateral accel limit: safety would block every frame until the driver brings the wheel back
         max_angle = get_max_angle_vm(max(CS.out.vEgoRaw, 1), self.VM, self.params)
-        self.lta_active = lat_active and (self.lta_active or abs(self.last_angle) < max_angle)
+        self.lta_active = lat_active and self.lta_release_frames == 0 and (self.lta_active or abs(self.last_angle) < max_angle)
 
         # Lateral accel and jerk limits from the vehicle model
         self.last_angle = apply_steer_angle_limits_vm(apply_angle, self.last_angle, CS.out.vEgoRaw, steering_angle,

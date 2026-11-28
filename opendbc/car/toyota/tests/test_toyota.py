@@ -191,7 +191,7 @@ class TestToyotaLtaController(unittest.TestCase):
     self.frame = 0
 
   def _step(self, speed: float, angle: float, lat_active: bool, desired: float | None = None, offset: float = 0.,
-            driver_torque: float = 0.) -> tuple[bool, bool]:
+            driver_torque: float = 0., rate: float = 0.) -> tuple[bool, bool]:
     """Runs the controller until it sends STEERING_LTA. angle is the torque sensor angle. Returns (request, safety allowed)"""
     while True:
       for _ in range(6):
@@ -201,7 +201,7 @@ class TestToyotaLtaController(unittest.TestCase):
                                                                                                "STEER_TORQUE_DRIVER": driver_torque}))
       self.safety.set_controls_allowed(True)
       self.CI.CS.out = structs.CarState(vEgo=speed, vEgoRaw=speed, steeringAngleDeg=angle - offset, steeringAngleOffsetDeg=offset,
-                                        steeringTorque=driver_torque)
+                                        steeringTorque=driver_torque, steeringRateDeg=rate)
       CC = structs.CarControl(latActive=lat_active, enabled=lat_active)
       CC.actuators.steeringAngleDeg = (angle if desired is None else desired) - offset
       _, can_sends = self.CI.CC.update(CC.as_reader(), self.CI.CS, int(self.frame * DT_CTRL * 1e9))
@@ -242,6 +242,34 @@ class TestToyotaLtaController(unittest.TestCase):
         for _ in range(100):
           self.assertEqual((True, True), self._step(10., 0., True, desired=10., driver_torque=driver_torque))
         self.assertAlmostEqual(self.sent_angle, expected, delta=0.06)
+
+  def test_release_in_fast_driver_turn(self):
+    # The driver spins the wheel through a turn: LTA is released (never blocked), then requested again 0.5 s after
+    params = CarControllerParams(self.CP)
+    for sign in (-1, 1):
+      with self.subTest(sign=sign):
+        self._reset()
+        for _ in range(50):
+          self.assertEqual((True, True), self._step(5., sign * 10., True, desired=sign * 10.))
+        wheel = 10.
+        while wheel < 300.:
+          wheel += 150. * DT_CTRL * 2  # STEERING_LTA period
+          self.assertEqual((False, True), self._step(5., sign * wheel, True, desired=sign * 10., driver_torque=sign * 150., rate=sign * 150.))
+        released = 0
+        while self._step(5., sign * 10., True, desired=sign * 10.) == (False, True):
+          released += 1
+        self.assertEqual(released, params.LTA_RELEASE_FRAMES - 1)
+        self.assertEqual((True, True), self._step(5., sign * 10., True, desired=sign * 10.))
+
+  def test_no_release_hands_off(self):
+    # openpilot holding a tight turn by itself, and the wheel returning on its own, never release LTA
+    for sign in (-1, 1):
+      with self.subTest(sign=sign):
+        self._reset()
+        for _ in range(100):
+          self.assertEqual((True, True), self._step(2., sign * 92., True, desired=sign * 92.))
+        for _ in range(50):
+          self.assertEqual((True, True), self._step(5., sign * 20., True, desired=sign * 20., rate=sign * 150.))
 
   def test_engage_beyond_lateral_accel_limit(self):
     # Engaging with the wheel past the lateral accel limit: wait until the driver brings it back, never send a blocked command
