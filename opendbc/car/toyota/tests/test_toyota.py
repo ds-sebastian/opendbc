@@ -1,12 +1,16 @@
+import itertools
 import unittest
 
 from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.structs import CarParams
 from opendbc.car.fw_versions import build_fw_dict
+from opendbc.car.lateral import get_max_angle_vm
 from opendbc.car.toyota.fingerprints import FW_VERSIONS
+from opendbc.car.toyota.carcontroller import get_safety_CP
 from opendbc.car.toyota.interface import CarInterface
-from opendbc.car.toyota.values import CAR, DBC, ToyotaFlags, FW_QUERY_CONFIG, PLATFORM_CODE_ECUS, \
+from opendbc.car.toyota.values import CAR, CarControllerParams, DBC, ToyotaFlags, FW_QUERY_CONFIG, PLATFORM_CODE_ECUS, \
                                                   FUZZY_EXCLUDED_PLATFORMS, get_platform_codes, match_fw_to_car_fuzzy
+from opendbc.car.vehicle_model import VehicleModel
 from opendbc.safety.tests.common import CANPackerSafety
 from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.testing import fuzzy_test
@@ -213,3 +217,24 @@ class TestToyotaLtaController(unittest.TestCase):
       self.assertEqual((True, True), self._step(10., 5., True, desired=15.))
     for _ in range(50):
       self.assertEqual((False, True), self._step(10., 5., True, desired=15., driver_torque=600.))
+
+  def test_engage_beyond_lateral_accel_limit(self):
+    # Engaging with the wheel past the lateral accel limit: wait until the driver brings it back, never send a blocked command
+    VM = VehicleModel(get_safety_CP())
+    for speed, rate, offset in itertools.product((15., 25., 35.), (5., 50., 100.), (0., 3., -3.)):
+      for sign in (-1, 1):
+        with self.subTest(speed=speed, rate=rate, offset=offset, sign=sign):
+          self._reset()
+          max_angle = get_max_angle_vm(speed, VM, CarControllerParams(self.CP))
+          for _ in range(10):
+            self._step(speed, sign * (max_angle + 5), False, offset=offset)
+
+          steering = []
+          angle = max_angle + 5
+          while angle > max_angle - 3:
+            angle -= rate * DT_CTRL * 2  # STEERING_LTA period
+            request, tx = self._step(speed, sign * angle, True, offset=offset)
+            self.assertTrue(tx)
+            steering.append((angle, request))
+          self.assertFalse(any(request for angle, request in steering if angle > max_angle))
+          self.assertTrue(steering[-1][1])
