@@ -134,10 +134,11 @@ class CarController(CarControllerBase):
         steering_angle = CS.out.steeringAngleDeg + CS.out.steeringAngleOffsetDeg
         apply_angle = actuators.steeringAngleDeg + CS.out.steeringAngleOffsetDeg
 
-        # While the driver overrides, torque is wound down below. Follow the wheel so the EPS
-        # doesn't pull it back to a stale angle when torque returns
-        if abs(CS.out.steeringTorque) >= self.params.MAX_LTA_DRIVER_TORQUE_ALLOWANCE:
-          apply_angle = steering_angle
+        # Yield to the driver like the stock camera's PERCENTAGE ramp, in angle space: blend the command toward the
+        # wheel as driver torque rises, following it fully where torque is wound down below
+        driver_blend = np.interp(abs(CS.out.steeringTorque), [self.params.LTA_DRIVER_BLEND_START,
+                                                               self.params.MAX_LTA_DRIVER_TORQUE_ALLOWANCE], [0., 1.])
+        apply_angle += driver_blend * (steering_angle - apply_angle)
 
         # Don't start steering while the last angle sent, which safety checks the next one against, is beyond the
         # lateral accel limit: safety would block every frame until the driver brings the wheel back

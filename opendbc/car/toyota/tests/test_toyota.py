@@ -232,6 +232,17 @@ class TestToyotaLtaController(unittest.TestCase):
       self.assertEqual((True, True), self._step(10., wheel, True, desired=15., driver_torque=200.))
       self.assertAlmostEqual(self.sent_angle, wheel, delta=0.06)
 
+  def test_driver_torque_blend(self):
+    # The command yields to the wheel gradually: plan below LTA_DRIVER_BLEND_START, wheel at MAX_LTA_DRIVER_TORQUE_ALLOWANCE
+    params = CarControllerParams(self.CP)
+    start, end = params.LTA_DRIVER_BLEND_START, params.MAX_LTA_DRIVER_TORQUE_ALLOWANCE
+    for driver_torque, expected in ((0., 10.), (start, 10.), ((start + end) / 2, 5.), (end - 1, 10. / (end - start))):
+      with self.subTest(driver_torque=driver_torque):
+        self._reset()
+        for _ in range(100):
+          self.assertEqual((True, True), self._step(10., 0., True, desired=10., driver_torque=driver_torque))
+        self.assertAlmostEqual(self.sent_angle, expected, delta=0.06)
+
   def test_engage_beyond_lateral_accel_limit(self):
     # Engaging with the wheel past the lateral accel limit: wait until the driver brings it back, never send a blocked command
     VM = VehicleModel(get_safety_CP())
