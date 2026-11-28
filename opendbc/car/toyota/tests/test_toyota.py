@@ -1,11 +1,14 @@
 import unittest
 
-from opendbc.car import Bus
+from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.structs import CarParams
 from opendbc.car.fw_versions import build_fw_dict
 from opendbc.car.toyota.fingerprints import FW_VERSIONS
+from opendbc.car.toyota.interface import CarInterface
 from opendbc.car.toyota.values import CAR, DBC, ToyotaFlags, FW_QUERY_CONFIG, PLATFORM_CODE_ECUS, \
                                                   FUZZY_EXCLUDED_PLATFORMS, get_platform_codes, match_fw_to_car_fuzzy
+from opendbc.safety.tests.common import CANPackerSafety
+from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.testing import fuzzy_test
 
 Ecu = CarParams.Ecu
@@ -166,3 +169,47 @@ class TestToyotaFingerprint(unittest.TestCase):
         platforms_with_shared_codes |= {str(platform), *matches}
 
     assert platforms_with_shared_codes == FUZZY_EXCLUDED_PLATFORMS, (len(platforms_with_shared_codes), len(FW_VERSIONS))
+
+
+class TestToyotaLtaController(unittest.TestCase):
+  """Drives the LTA car controller with the panda safety in the loop."""
+
+  def setUp(self):
+    self._reset()
+
+  def _reset(self):
+    self.CP = CarInterface.get_non_essential_params(CAR.TOYOTA_RAV4_TSS2_2023)
+    self.CI = CarInterface(self.CP)
+    self.safety = libsafety_py.libsafety
+    self.safety.set_safety_hooks(self.CP.safetyConfigs[0].safetyModel.raw, self.CP.safetyConfigs[0].safetyParam)
+    self.safety.init_tests()
+    self.packer = CANPackerSafety("toyota_nodsu_pt_generated")
+    self.frame = 0
+
+  def _step(self, speed: float, angle: float, lat_active: bool, desired: float | None = None, offset: float = 0.,
+            driver_torque: float = 0.) -> tuple[bool, bool]:
+    """Runs the controller until it sends STEERING_LTA. angle is the torque sensor angle. Returns (request, safety allowed)"""
+    while True:
+      for _ in range(6):
+        self.safety.safety_rx_hook(self.packer.make_can_msg_safety("WHEEL_SPEEDS", 0, {f"WHEEL_SPEED_{n}": speed * 3.6 for n in ("FR", "FL", "RR", "RL")}))
+        # the safety keeps the last few samples, keep them all equal to this frame's
+        self.safety.safety_rx_hook(self.packer.make_can_msg_safety("STEER_TORQUE_SENSOR", 0, {"STEER_ANGLE": angle,
+                                                                                               "STEER_TORQUE_DRIVER": driver_torque}))
+      self.safety.set_controls_allowed(True)
+      self.CI.CS.out = structs.CarState(vEgo=speed, vEgoRaw=speed, steeringAngleDeg=angle - offset, steeringAngleOffsetDeg=offset,
+                                        steeringTorque=driver_torque)
+      CC = structs.CarControl(latActive=lat_active, enabled=lat_active)
+      CC.actuators.steeringAngleDeg = (angle if desired is None else desired) - offset
+      _, can_sends = self.CI.CC.update(CC.as_reader(), self.CI.CS, int(self.frame * DT_CTRL * 1e9))
+      self.frame += 1
+      self.safety.set_timer(int(self.frame * DT_CTRL * 1e6))
+      for addr, dat, bus in can_sends:
+        if addr == 0x191:
+          return bool(dat[0] & 1), self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat))
+
+  def test_driver_override_request_cut(self):
+    # Above MAX_USER_TORQUE the request is cut: the angle must follow the wheel, not the plan, or safety blocks it
+    for _ in range(50):
+      self.assertEqual((True, True), self._step(10., 5., True, desired=15.))
+    for _ in range(50):
+      self.assertEqual((False, True), self._step(10., 5., True, desired=15., driver_torque=600.))
