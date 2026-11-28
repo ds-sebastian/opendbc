@@ -209,6 +209,8 @@ class TestToyotaLtaController(unittest.TestCase):
       self.safety.set_timer(int(self.frame * DT_CTRL * 1e6))
       for addr, dat, bus in can_sends:
         if addr == 0x191:
+          angle_can = (dat[1] << 8) | dat[2]
+          self.sent_angle = (angle_can - (1 << 16) if angle_can & 0x8000 else angle_can) * 0.0573
           return bool(dat[0] & 1), self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat))
 
   def test_driver_override_request_cut(self):
@@ -217,6 +219,18 @@ class TestToyotaLtaController(unittest.TestCase):
       self.assertEqual((True, True), self._step(10., 5., True, desired=15.))
     for _ in range(50):
       self.assertEqual((False, True), self._step(10., 5., True, desired=15., driver_torque=600.))
+
+  def test_driver_override_follows_wheel(self):
+    # While the driver overrides, torque is wound down and the command follows the wheel (through the same limits), so
+    # torque returns without a pull toward a stale angle
+    for _ in range(50):
+      self._step(10., 5., True, desired=15.)
+    self.assertAlmostEqual(self.sent_angle, 15., delta=0.06)
+    for _ in range(15):
+      self.assertEqual((True, True), self._step(10., 5., True, desired=15., driver_torque=200.))
+    for wheel in (5. - 0.3 * i for i in range(50)):
+      self.assertEqual((True, True), self._step(10., wheel, True, desired=15., driver_torque=200.))
+      self.assertAlmostEqual(self.sent_angle, wheel, delta=0.06)
 
   def test_engage_beyond_lateral_accel_limit(self):
     # Engaging with the wheel past the lateral accel limit: wait until the driver brings it back, never send a blocked command

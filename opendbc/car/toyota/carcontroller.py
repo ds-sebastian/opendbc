@@ -134,6 +134,11 @@ class CarController(CarControllerBase):
         steering_angle = CS.out.steeringAngleDeg + CS.out.steeringAngleOffsetDeg
         apply_angle = actuators.steeringAngleDeg + CS.out.steeringAngleOffsetDeg
 
+        # While the driver overrides, torque is wound down below. Follow the wheel so the EPS
+        # doesn't pull it back to a stale angle when torque returns
+        if abs(CS.out.steeringTorque) >= self.params.MAX_LTA_DRIVER_TORQUE_ALLOWANCE:
+          apply_angle = steering_angle
+
         # Don't start steering while the last angle sent, which safety checks the next one against, is beyond the
         # lateral accel limit: safety would block every frame until the driver brings the wheel back
         max_angle = get_max_angle_vm(max(CS.out.vEgoRaw, 1), self.VM, self.params)
