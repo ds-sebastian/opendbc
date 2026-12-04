@@ -79,15 +79,12 @@ class CarState(CarStateBase):
       if not self.CP.flags & ToyotaFlags.DISABLE_RADAR.value:
         ret.stockAeb = bool(cp_acc.vl["PRE_COLLISION"]["PRECOLLISION_ACTIVE"] and cp_acc.vl["PRE_COLLISION"]["FORCE"] < -1e-5)
 
-    self.parse_wheel_speeds(ret,
-      cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_FL"],
-      cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_FR"],
-      cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_RL"],
-      cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_RR"],
-    )
+    wheel_speeds = [cp.vl["WHEEL_SPEEDS"][f"WHEEL_SPEED_{whl}"] for whl in ("FL", "FR", "RL", "RR")]
+    self.parse_wheel_speeds(ret, *wheel_speeds)
     ret.vEgoCluster = ret.vEgo * 1.015  # minimum of all the cars
 
-    ret.standstill = abs(ret.vEgoRaw) < 1e-3
+    # moving if any wheel turns, either way, like the safety
+    ret.standstill = all(abs(speed) < 1e-3 for speed in wheel_speeds)
 
     ret.vehicleSensorsInvalid = any(cp.vl["WHEEL_SPEEDS"][f"WHEEL_SPEED_{whl}_FAULT"]
                                     for whl in ("FL", "FR", "RL", "RR"))
@@ -153,6 +150,11 @@ class CarState(CarStateBase):
       self.acc_type = cp_acc.vl["ACC_CONTROL"]["ACC_TYPE"]
       ret.stockFcw = bool(cp_acc.vl["PCS_HUD"]["FCW"])
 
+    # radar-ACC cars: the radar also reports its PCS alarm on its own bus, which keeps running when openpilot disables the radar
+    if self.CP.flags & ToyotaFlags.RADAR_ACC:
+      pcs = can_parsers[Bus.radar].vl["PCS_STATE"]
+      ret.stockFcw = ret.stockFcw or bool(pcs["PCS_ALARM"] and pcs["POWER_UP"] == 0)
+
     # some TSS2 cars have low speed lockout permanently set, so ignore on those cars
     # these cars are identified by an ACC_TYPE value of 2.
     # TODO: it is possible to avoid the lockout and gain stop and go if you
@@ -207,7 +209,11 @@ class CarState(CarStateBase):
       ("BLINKERS_STATE", float('nan')),
     ]
 
-    return {
+    parsers = {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, 0),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 2),
     }
+    if CP.flags & ToyotaFlags.RADAR_ACC:
+      # not required (nan), so a quiet radar bus never makes CAN invalid
+      parsers[Bus.radar] = CANParser(DBC[CP.carFingerprint][Bus.radar], [("PCS_STATE", float('nan'))], 1)
+    return parsers

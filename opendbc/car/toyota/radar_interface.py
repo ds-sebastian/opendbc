@@ -7,6 +7,11 @@ from opendbc.car.interfaces import RadarInterfaceBase
 
 
 def _create_radar_can_parser(CP):
+  if CP.flags & ToyotaFlags.RADAR_ACC:
+    # Continental ARS510: the target the radar's own ACC follows (50 Hz), the radar's cycle clock and its fault flag
+    messages = [('ACC_TARGET_1', 50), ('ACC_TARGET_2', 50), ('ACC_TARGET_3', 50), ('EVENT_STATE', float('nan'))]
+    return CANParser(DBC[CP.carFingerprint][Bus.radar], messages, 1)
+
   if CP.flags & ToyotaFlags.TSS2:
     RADAR_A_MSGS = list(range(0x180, 0x190))
     RADAR_B_MSGS = list(range(0x190, 0x1a0))
@@ -14,11 +19,7 @@ def _create_radar_can_parser(CP):
     RADAR_A_MSGS = list(range(0x210, 0x220))
     RADAR_B_MSGS = list(range(0x220, 0x230))
 
-  msg_a_n = len(RADAR_A_MSGS)
-  msg_b_n = len(RADAR_B_MSGS)
-  messages = list(zip(RADAR_A_MSGS + RADAR_B_MSGS, [20] * (msg_a_n + msg_b_n), strict=True))
-
-  messages.append(('STATUS_MSG', 10))
+  messages = [(addr, 20) for addr in RADAR_A_MSGS + RADAR_B_MSGS] + [('STATUS_MSG', 10)]
 
   return CANParser(DBC[CP.carFingerprint][Bus.radar], messages, 1)
 
@@ -26,6 +27,15 @@ def _create_radar_can_parser(CP):
 class RadarInterface(RadarInterfaceBase):
   def __init__(self, CP):
     super().__init__(CP)
+    # radar-ACC cars (RAV4 2022-25, C-HR, Yaris) have a Continental ARS510: its ACC target becomes the one point
+    self.use_ars510 = bool(CP.flags & ToyotaFlags.RADAR_ACC)
+    self.rcp = None if CP.radarUnavailable else _create_radar_can_parser(CP)
+    if self.use_ars510:
+      self.trigger_msg = 0x239  # ACC_TARGET_3, last of the ACC target frames, carries the radar's cycle clock
+      self.ars510_cycle = 0
+      self.ars510_fault_cycles = 0
+      return
+
     if CP.flags & ToyotaFlags.TSS2:
       self.RADAR_A_MSGS = list(range(0x180, 0x190))
       self.RADAR_B_MSGS = list(range(0x190, 0x1a0))
@@ -35,36 +45,51 @@ class RadarInterface(RadarInterfaceBase):
 
     self.valid_cnt = {key: 0 for key in self.RADAR_A_MSGS}
 
-    self.rcp = None if CP.radarUnavailable else _create_radar_can_parser(CP)
     self.trigger_msg = self.RADAR_B_MSGS[-1]
-    self.updated_messages = set()
 
-  def update(self, can_strings):
-    if self.rcp is None:
-      return super().update(None)
+  def _update_ars510(self, rcp, updated_messages):
+    if 0x196 in updated_messages:
+      # RADAR_FAULT is held while the radar declares itself blocked, and set on one cycle at power-up
+      self.ars510_fault_cycles = self.ars510_fault_cycles + 1 if rcp.vl['EVENT_STATE']['RADAR_FAULT'] else 0
 
-    vls = self.rcp.update(can_strings)
-    self.updated_messages.update(vls)
-
-    if self.trigger_msg not in self.updated_messages:
+    # the ACC target frames repeat at 50 Hz; publish once per radar cycle (16.7 Hz), when the radar's clock advances
+    cycle = rcp.vl['ACC_TARGET_3']['TIMESTAMP']
+    if cycle == self.ars510_cycle:
       return None
+    self.ars510_cycle = cycle
 
-    rr = self._update(self.updated_messages)
-    self.updated_messages.clear()
-
-    return rr
-
-  def _update(self, updated_messages):
     ret = RadarData()
-    if not self.rcp.can_valid:
+    if not rcp.can_valid:
+      ret.errors.canError = True
+      return ret
+    if self.ars510_fault_cycles >= 2:
+      ret.errors.radarUnavailableTemporary = True
+      return ret
+
+    target, position = rcp.vl["ACC_TARGET_1"], rcp.vl["ACC_TARGET_2"]
+    if target["STATE"] == 5 and position["PRESENT"]:  # 1 = idle, with every field zero
+      pt = RadarData.RadarPoint()
+      pt.trackId = int(target["TARGET_ID"])
+      pt.dRel = position["LONG_DIST"]
+      pt.yRel = position["LAT_DIST"]
+      pt.vRel = target["REL_SPEED"]
+      ret.points = [pt]
+    return ret
+
+  def _update(self, rcp, updated_messages):
+    if self.use_ars510:
+      return self._update_ars510(rcp, updated_messages)
+
+    ret = RadarData()
+    if not rcp.can_valid:
       ret.errors.canError = True
 
-    if self.rcp.vl['STATUS_MSG']['RADAR_STATUS'] != 1 or self.rcp.vl['STATUS_MSG']['RADAR_PRE_FAULT'] != 0:
+    if rcp.vl['STATUS_MSG']['RADAR_STATUS'] != 1 or rcp.vl['STATUS_MSG']['RADAR_PRE_FAULT'] != 0:
       ret.errors.radarUnavailableTemporary = True
 
     for ii in sorted(updated_messages):
       if ii in self.RADAR_A_MSGS:
-        cpt = self.rcp.vl[ii]
+        cpt = rcp.vl[ii]
 
         if cpt['LONG_DIST'] >= 255 or cpt['NEW_TRACK']:
           self.valid_cnt[ii] = 0    # reset counter
@@ -73,7 +98,7 @@ class RadarInterface(RadarInterfaceBase):
         else:
           self.valid_cnt[ii] = max(self.valid_cnt[ii] - 1, 0)
 
-        score = self.rcp.vl[ii+16]['SCORE']
+        score = rcp.vl[ii+16]['SCORE']
         # print ii, self.valid_cnt[ii], score, cpt['VALID'], cpt['LONG_DIST'], cpt['LAT_DIST']
 
         # radar point only valid if it's a valid measurement and score is above 50
